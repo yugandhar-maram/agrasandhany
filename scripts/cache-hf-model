@@ -1,0 +1,72 @@
+#!/bin/sh
+# Pre-fetch a Hugging Face model into the local cache, so the daemon can load it
+# without a network round-trip on first use (pair with HF_HUB_OFFLINE=1 to run
+# fully offline). Useful for warming the cache ahead of time or provisioning a
+# machine before going offline.
+#
+# Usage:
+#   scripts/cache-hf-model <model-id> [--with-onnx]
+#
+# Examples:
+#   scripts/cache-hf-model BAAI/bge-small-en-v1.5
+#   scripts/cache-hf-model Alibaba-NLP/gte-modernbert-base --with-onnx
+#
+# By default the multi-GB onnx/ variants are skipped (the PyTorch/SentenceTransformer
+# path doesn't use them). Pass --with-onnx to include onnx/model.onnx for the ONNX
+# embeddings provider.
+#
+# SECURITY: only fetch models from sources you trust. A HF repo can ship pickle
+# weights (pytorch_model.bin) or custom modeling code that executes when LOADED
+# (not here — this only downloads). Hindsight defaults to trust_remote_code=False,
+# which blocks custom-code models; do not override that for an untrusted model.
+#
+# Note: downloads via the OS trust store (truststore), so it also works on networks
+# behind a TLS-inspecting proxy where plain huggingface_hub fails cert verification.
+set -e
+cd "$(dirname "$0")/.."
+
+usage() {
+  echo "Usage: scripts/cache-hf-model <model-id> [--with-onnx]" >&2
+  echo "  e.g. scripts/cache-hf-model Alibaba-NLP/gte-modernbert-base" >&2
+  exit 2
+}
+
+MODEL=""
+WITH_ONNX=0
+for arg in "$@"; do
+  case "$arg" in
+    --with-onnx) WITH_ONNX=1 ;;
+    -*) echo "Unknown option: $arg" >&2; usage ;;
+    *) [ -n "$MODEL" ] && { echo "Unexpected extra argument: $arg" >&2; usage; }
+       MODEL="$arg" ;;
+  esac
+done
+[ -z "$MODEL" ] && usage
+
+MODEL="$MODEL" WITH_ONNX="$WITH_ONNX" \
+  uv run --with huggingface_hub --with truststore python - <<'PY'
+import os
+import sys
+
+import truststore
+
+truststore.inject_into_ssl()  # use the OS trust store (handles corporate proxy CA)
+from huggingface_hub import snapshot_download
+
+model = os.environ["MODEL"]
+with_onnx = os.environ["WITH_ONNX"] == "1"
+
+# Skip onnx/ unless asked; the .onnx files are large and unused by the PyTorch path.
+ignore = None if with_onnx else ["onnx/*", "*.onnx"]
+
+print(f"Downloading {model}" + ("" if with_onnx else " (skipping onnx/ — pass --with-onnx to include)"))
+for attempt in range(1, 4):
+    try:
+        path = snapshot_download(repo_id=model, ignore_patterns=ignore)
+        print(f"OK -> {path}")
+        break
+    except Exception as e:
+        print(f"  attempt {attempt} failed: {type(e).__name__}: {str(e)[:120]}", file=sys.stderr)
+        if attempt == 3:
+            raise
+PY
